@@ -323,8 +323,8 @@ function derive() {
   let d = state.raw;
   if (state.type === 'renko') { state.brick = renkoSize(d); const r = renko(d, state.brick); if (r.length > 1) d = r; else state.brick = 0; }
   state.data = d;
-  state.extRuns = []; // [firstIndex, lastIndex] of each stretch of pre-market / after-hours bars
-  d.forEach((b, i) => { if (b.x) { const r = state.extRuns[state.extRuns.length - 1]; if (r && r[1] === i - 1) r[1] = i; else state.extRuns.push([i, i]); } });
+  state.extRuns = []; // [firstIndex, lastIndex, kind] of each stretch of pre-market / after-hours (x 1) or overnight (x 2) bars
+  d.forEach((b, i) => { if (b.x) { const r = state.extRuns[state.extRuns.length - 1]; if (r && r[1] === i - 1 && r[2] === b.x) r[1] = i; else state.extRuns.push([i, i, b.x]); } });
   timeIdx = new Map(d.map((b, i) => [b.time, i]));
 }
 const toLine = (d, a) => { const o = []; for (let i = 0; i < d.length; i++) if (a[i] != null) o.push({ time: d[i].time, value: a[i] }); return o; };
@@ -1340,8 +1340,9 @@ function frame() {
   const items = list(); selHandles = [];
   ctx.save(); ctx.beginPath(); ctx.rect(0, 0, g.w, g.h); ctx.clip();
   ctx.fillStyle = 'rgba(120,150,255,.09)'; // shade pre-market / after-hours stretches
-  for (const [a, b] of state.extRuns) {
+  for (const [a, b, kind] of state.extRuns) {
     const x1 = g.x0 + (a - 0.5) * g.sp, x2 = g.x0 + (b + 0.5) * g.sp;
+    ctx.fillStyle = kind === 2 ? 'rgba(150,100,255,.16)' : 'rgba(120,150,255,.09)'; // overnight session a deeper violet
     if (x2 > 0 && x1 < g.w) ctx.fillRect(x1, 0, x2 - x1, g.h);
   }
   const vp = S.inds.find((it) => it.vp); if (vp) drawProfile(g, vp);
@@ -1445,7 +1446,8 @@ function renderWatch() {
         el('span', { className: 'c ' + (r ? cls(r.chg) : ''), textContent: r ? fmtChg(r.chgAbs, r.last) : '' }),
         el('span', { className: 'c ' + (r ? cls(r.chg) : ''), textContent: r ? fmtPct(r.chg) : '' }), rm);
       if (state.ext && r && r.extPrice != null) { // second line: latest pre-market / after-hours price, change vs the regular close
-        li.children[1].append(el('span', { className: 'x', textContent: t('ext ') + fmtLast(r.extPrice), title: t('Latest extended-hours price') }));
+        const night = r.extSession === 'overnight';
+        li.children[1].append(el('span', { className: 'x' + (night ? ' night' : ''), textContent: t(night ? 'night ' : 'ext ') + fmtLast(r.extPrice), title: t(night ? 'Latest overnight-session price (9 pm–4 am ET)' : 'Latest extended-hours price') }));
         li.children[2].append(el('span', { className: 'x ' + cls(r.extChg), textContent: fmtChg(r.extPrice - r.last, r.last), title: t('Change from the regular-session close') }));
         li.children[3].append(el('span', { className: 'x ' + cls(r.extChg), textContent: fmtPct(r.extChg), title: t('Change from the regular-session close') }));
       }

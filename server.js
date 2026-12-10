@@ -176,6 +176,32 @@ async function nasdaq(symbol, interval, days) {
   }
   return null;
 }
+// The overnight session (9 pm - 4 am ET, on Nasdaq and NYSE Arca since 6 December 2026; the trading day now starts at
+// 9 pm the evening before). Yahoo has no bars for it, but Nasdaq's intraday chart has one price and volume per minute
+// for the current trading day, overnight included, for US stocks and ETFs. Only the latest night is available.
+// Each point: { t: ET wall-clock time in seconds (the convention the charts use), p: price, v: volume }.
+function overnightMinutes(symbol) {
+  return cached('night|' + symbol, 60000, async () => {
+    if (!US_RE.test(symbol)) return [];
+    for (const cls of ['stocks', 'etf']) {
+      let j = null;
+      try {
+        const r = await fetch(`https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol.replace('-', '.'))}/chart?assetclass=${cls}&charttype=rs`,
+          { headers: { ...HEADERS, Origin: 'https://www.nasdaq.com', Referer: 'https://www.nasdaq.com/' }, signal: AbortSignal.timeout(5000) }); // short: a chart must not wait long for this
+        if (r.ok) j = await r.json();
+      } catch { return []; } // unreachable: no overnight bars this time (remembered for a minute)
+      const pts = j && j.data && Array.isArray(j.data.chart) ? j.data.chart : null;
+      if (!pts || !pts.length) continue; // not this asset class: try the other
+      const out = [];
+      for (const q of pts) {
+        const t = Math.round(q.x / 1000), h = Math.floor((t % 86400) / 3600), p = Number(q.y);
+        if ((h >= 20 || h < 4) && p > 0) out.push({ t, p, v: Number(q.w) || 0 });
+      }
+      return out;
+    }
+    return [];
+  });
+}
 const BACKUPS = [['Binance', binance], ['Coinbase', coinbase], ['Nasdaq', nasdaq]];
 async function backupCandles(symbol, interval, range) {
   const days = RANGE_DAYS[range] || 0;
@@ -228,7 +254,7 @@ async function diagnose() {
 }
 
 // ---- candles ------------------------------------------------------------
-// ext = include pre-market and after-hours bars (intraday only); those bars get x: 1
+// ext = include pre-market and after-hours bars (intraday only); those bars get x: 1, and overnight-session bars x: 2
 function candles(symbol, interval, range, ext = false) {
   const intraday = interval.endsWith('m');
   ext = ext && intraday;
@@ -262,6 +288,17 @@ function candles(symbol, interval, range, ext = false) {
       if (hasSessions) { const s = t % 86400; if (s < regStart || s >= regEnd) bar.x = 1; }
       byTime.set(t, bar);
     }
+    // US stocks and ETFs: add the overnight session's bars, built from Nasdaq's one-minute prices
+    if (hasSessions && STEP[interval] && m.exchangeTimezoneName === 'America/New_York') {
+      const step = STEP[interval], made = new Set();
+      for (const pt of await overnightMinutes(symbol)) {
+        const t = Math.floor(pt.t / step) * step;
+        let b = byTime.get(t);
+        if (b && !made.has(t)) continue; // Yahoo has this bar: keep Yahoo's
+        if (!b) { b = { time: t, open: pt.p, high: pt.p, low: pt.p, close: pt.p, volume: 0, x: 2 }; byTime.set(t, b); made.add(t); }
+        b.high = Math.max(b.high, pt.p); b.low = Math.min(b.low, pt.p); b.close = pt.p; b.volume += pt.v;
+      }
+    }
     const bars = [...byTime.values()].sort((a, b) => a.time - b.time);
     return {
       symbol,
@@ -293,12 +330,12 @@ function lastRsi(c, p = 14) {
 }
 const pct = (a, b) => (a != null && b ? (a / b - 1) * 100 : null);
 
-// latest pre-market / after-hours price, if the most recent 5-minute bar is outside the regular session
+// latest pre-market / after-hours / overnight price, if the most recent 5-minute bar is outside the regular session
 async function extQuote(symbol, last) {
   try {
     const e = await candles(symbol, '5m', '1d', true);
     const b = e.bars[e.bars.length - 1];
-    return b && b.x ? { extPrice: b.close, extChg: pct(b.close, last) } : {};
+    return b && b.x ? { extPrice: b.close, extChg: pct(b.close, last), extSession: b.x === 2 ? 'overnight' : 'extended' } : {};
   } catch { return {}; }
 }
 
@@ -591,7 +628,7 @@ function ibkrSnapshot(wantAccount) {
 // ---- MCP server (run with --mcp) --------------------------------------------
 // Speaks the Model Context Protocol over stdin/stdout so an AI app can read market
 // data, run screens and read the saved watchlist and drawings. Read-only.
-const VERSION = '2.4.0'; // keep in step with package.json; shown in the app, the console and the MCP handshake
+const VERSION = '2.5.0'; // keep in step with package.json; shown in the app, the console and the MCP handshake
 const TF = { '1m': ['1m', '5d'], '5m': ['5m', '1mo'], '15m': ['15m', '1mo'], '1h': ['60m', '6mo'], '1D': ['1d', '5y'], '1W': ['1wk', '10y'], '1M': ['1mo', 'max'] };
 const UNIVERSES = {
   us_large_caps: 'AAPL MSFT NVDA GOOGL AMZN META TSLA AVGO BRK-B LLY JPM V UNH XOM MA COST HD PG JNJ WMT NFLX ABBV BAC CRM ORCL KO CVX MRK AMD PEP ADBE TMO LIN CSCO ACN MCD ABT WFC IBM GE QCOM DIS INTC CAT VZ TXN PFE UBER BA',
@@ -620,7 +657,7 @@ function quoteRow(m) {
     vs_sma50_pct: num(m.vs50), vs_sma200_pct: num(m.vs200), from_52w_high_pct: num(m.fromHigh), from_52w_low_pct: num(m.fromLow),
     perf_1w_pct: num(m.w1), perf_1m_pct: num(m.m1), perf_3m_pct: num(m.m3),
   };
-  if (m.extPrice != null) { q.extended_hours_price = num(m.extPrice); q.extended_hours_change_pct = num(m.extChg); }
+  if (m.extPrice != null) { q.extended_hours_price = num(m.extPrice); q.extended_hours_change_pct = num(m.extChg); q.extended_hours_session = m.extSession === 'overnight' ? 'overnight (9 pm - 4 am ET)' : 'pre-market / after-hours'; }
   return q;
 }
 async function quotes(symbols) {
@@ -665,21 +702,21 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_quote',
-    description: 'Latest price, daily change, volume, RSI, moving averages, 52-week position and recent performance for up to 25 symbols. Includes the extended-hours price for US stocks when one exists. Prices may be delayed.',
+    description: 'Latest price, daily change, volume, RSI, moving averages, 52-week position and recent performance for up to 25 symbols. Includes the extended-hours price for US stocks when one exists (pre-market, after-hours, or the overnight session 9 pm - 4 am ET). Prices may be delayed.',
     inputSchema: { type: 'object', properties: { symbols: { type: 'array', items: symProp, minItems: 1, maxItems: 25 } }, required: ['symbols'] },
     run: async (a) => quotes([...new Set((Array.isArray(a.symbols) ? a.symbols : [a.symbols]).map(needSymbol))].slice(0, 25)),
   },
   {
     name: 'get_price_history',
     description: 'OHLCV bars for one symbol, oldest first. Times are in the exchange\'s local time.',
-    inputSchema: { type: 'object', properties: { symbol: symProp, timeframe: tfProp, limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Most recent bars to return. Default 100.' }, extended_hours: { type: 'boolean', description: 'Include pre-market and after-hours bars (intraday timeframes, US stocks and ETFs).' } }, required: ['symbol'] },
+    inputSchema: { type: 'object', properties: { symbol: symProp, timeframe: tfProp, limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Most recent bars to return. Default 100.' }, extended_hours: { type: 'boolean', description: 'Include pre-market, after-hours and overnight-session bars (intraday timeframes, US stocks and ETFs). Overnight bars (session: "overnight") are available for the latest night only.' } }, required: ['symbol'] },
     run: async (a) => {
       const tfName = a.timeframe || '1D', [interval, range] = needTf(tfName), intraday = interval.endsWith('m');
       const d = await candles(needSymbol(a.symbol), interval, range, !!a.extended_hours);
       const limit = Math.min(500, Math.max(1, Math.floor(a.limit) || 100));
       return {
         symbol: d.symbol, name: d.name, currency: d.currency, exchange: d.exchange, timeframe: tfName,
-        bars: d.bars.slice(-limit).map((b) => ({ time: fmtTime(b.time, intraday), open: num(b.open), high: num(b.high), low: num(b.low), close: num(b.close), volume: b.volume, ...(b.x ? { session: 'extended' } : {}) })),
+        bars: d.bars.slice(-limit).map((b) => ({ time: fmtTime(b.time, intraday), open: num(b.open), high: num(b.high), low: num(b.low), close: num(b.close), volume: b.volume, ...(b.x ? { session: b.x === 2 ? 'overnight' : 'extended' } : {}) })),
       };
     },
   },
