@@ -310,6 +310,8 @@ const T = {
   'New section': ['新分组', '新分組', '新しいセクション'],
   'ext ': ['盘外 ', '盤外 ', '時間外 '],
   'Latest extended-hours price': ['最新盘前/盘后价格', '最新盤前/盤後價格', '最新の時間外価格'],
+  'night ': ['夜盘 ', '夜盤 ', '夜間 '],
+  'Latest overnight-session price (9 pm–4 am ET)': ['最新夜盘价格（美东时间 21:00–次日 4:00）', '最新夜盤價格（美東時間 21:00–次日 4:00）', '最新の夜間取引価格（米国東部時間 21:00〜翌 4:00）'],
   'Change from the regular-session close': ['相对正常交易时段收盘价的涨跌', '相對正常交易時段收盤價的漲跌', '通常取引終値からの変化'],
   // IBKR positions
   'Positions': ['持仓', '持倉', 'ポジション'],

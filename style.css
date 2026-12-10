@@ -156,6 +156,7 @@ html.phone #dstyle button { width: 32px; height: 32px; }
 #wlist .p, #wlist .c { text-align: right; }
 #wlist .x { display: block; font-size: 11px; color: var(--muted); }
 #wlist .x.up { color: var(--up); } #wlist .x.down { color: var(--down); }
+#wlist .x.night { color: #9b7bff; } /* overnight-session price */
 #lgSrc, #webNote { text-decoration: none; white-space: nowrap; }
 #lgSrc, #webNote, #lgOhlc .tag {background: rgba(120,150,255,.18); color: var(--tag); border-radius: 4px; padding: 0 6px; font-size: 11px; }
 
