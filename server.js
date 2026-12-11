@@ -415,6 +415,7 @@ async function handleApi(url, req, res) {
     return send(res, 200, { ok: true });
   }
   if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+  if (url.pathname === '/api/alive') return aliveStream(req, res); // an open app window (stays open)
   if (url.pathname === '/api/version') return send(res, 200, { version: VERSION });
   if (url.pathname === '/api/diag') return send(res, 200, await cached('diag', 10000, diagnose));
   if (url.pathname === '/api/ibkr') {
@@ -632,7 +633,7 @@ function ibkrSnapshot(wantAccount) {
 // ---- MCP server (run with --mcp) --------------------------------------------
 // Speaks the Model Context Protocol over stdin/stdout so an AI app can read market
 // data, run screens and read the saved watchlist and drawings. Read-only.
-const VERSION = '2.6.0'; // keep in step with package.json; shown in the app, the console and the MCP handshake
+const VERSION = '2.6.1'; // keep in step with package.json; shown in the app, the console and the MCP handshake
 const TF = { '1m': ['1m', '5d'], '5m': ['5m', '1mo'], '15m': ['15m', '1mo'], '1h': ['60m', '6mo'], '1D': ['1d', '5y'], '1W': ['1wk', '10y'], '1M': ['1mo', 'max'] };
 const UNIVERSES = {
   us_large_caps: 'AAPL MSFT NVDA GOOGL AMZN META TSLA AVGO BRK-B LLY JPM V UNH XOM MA COST HD PG JNJ WMT NFLX ABBV BAC CRM ORCL KO CVX MRK AMD PEP ADBE TMO LIN CSCO ACN MCD ABT WFC IBM GE QCOM DIS INTC CAT VZ TXN PFE UBER BA',
@@ -908,6 +909,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Open app windows: each page keeps a connection to /api/alive open (see app.js), so the server knows when the
+// last window is closed, however the browser arranges its processes.
+let windows = 0, everWindow = false, windowGoneAt = 0;
+function aliveStream(req, res) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+  res.write(': open\n\n');
+  windows++; everWindow = true;
+  const ping = setInterval(() => res.write(': ping\n\n'), 15000);
+  req.on('close', () => { clearInterval(ping); windows--; if (!windows) windowGoneAt = Date.now(); });
+}
+// The packaged app stops when its last window has been closed for 5 seconds (time enough for a reload). If no window
+// connects within 45 seconds of starting, the app window did not work: open the default browser instead.
+function watchWindows() {
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (windows > 0) return;
+    if (everWindow) { if (Date.now() - windowGoneAt > 5000) process.exit(0); return; }
+    if (Date.now() - started > 45000) { clearInterval(timer); openBrowser(); stopWhenIdle(); }
+  }, 1000);
+}
 const URL_LOCAL = `http://localhost:${PORT}`;
 const NO_OPEN = !!process.env.NO_OPEN || process.argv.includes('--no-open');
 let lastRequest = Date.now();
@@ -938,7 +959,9 @@ function openApp(owner) {
         '--disable-background-mode', '--disable-features=msEdgeStartupBoost,Translate', '--window-size=1440,900'], { stdio: 'ignore', detached: !owner });
       if (!owner) { child.unref(); return; }
       child.on('error', () => { openBrowser(); stopWhenIdle(); });
-      child.on('exit', () => process.exit(0)); // the window was closed: the app is done
+      // Not child.on('exit'): when an Edge with this profile is already running (say, one still shutting down),
+      // the new Edge process hands the window over to it and exits at once, while the window stays open.
+      watchWindows();
       return;
     } catch { /* fall through to the default browser */ }
   }
@@ -948,7 +971,7 @@ function openApp(owner) {
 // Shown in a normal browser tab there is no window to watch, and the exe has no console to close, so it stops
 // by itself once the page has been closed for ten minutes (an open page asks for prices at least once a minute).
 function stopWhenIdle() {
-  setInterval(() => { if (Date.now() - lastRequest > 10 * 60000) process.exit(0); }, 30000);
+  setInterval(() => { if (!windows && Date.now() - lastRequest > 10 * 60000) process.exit(0); }, 30000);
 }
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') { // already running: show its window instead of starting twice

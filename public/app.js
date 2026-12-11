@@ -2373,6 +2373,9 @@ function longPress(area) {
 }
 longPress(stage); longPress($('#wlist'));
 
+// Desktop app: tell the local server this window is open (it stops once the last window has closed).
+// EventSource reconnects by itself if the connection drops.
+if (!WEB && !EMBED && window.EventSource) { try { new EventSource('/api/alive'); } catch { /* the server falls back to its idle timer */ } }
 if (!LW) showMsg(t('Could not load the charting library (needs an internet connection). Reload to retry.'));
 else (EMBED ? Promise.resolve() : pullState()).then(() => {
   setTool('cursor'); renderWatch(); renderGrid();
