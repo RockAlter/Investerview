@@ -3,7 +3,8 @@
 // A web page may only call services that allow it, so prices come from, in this order:
 //   crypto:          Binance, then Coinbase (both allow web pages), then the sources below
 //   everything else: 1. the InvestorView data proxy (worker/worker.js, a Cloudflare Worker that
-//                       asks Yahoo Finance, then Nasdaq, then Tencent on the page's behalf)
+//                       asks Yahoo Finance, then Nasdaq, then Tencent on the page's behalf; the only
+//                       source of pre-market, after-hours and overnight-session bars)
 //                    2. Tencent Finance directly (daily, weekly and monthly bars; US, Hong Kong
 //                       and China stocks and the main indices)
 //                    3. Yahoo Finance through the public AllOrigins proxy (everything, but slow
@@ -11,7 +12,7 @@
 // A source that fails is skipped for two minutes, so the page switches over by itself.
 (() => {
 'use strict';
-const VERSION = '2.5.0'; // keep in step with server.js and package.json
+const VERSION = '2.6.0'; // keep in step with server.js and package.json
 const DOWNLOAD = 'https://github.com/RockAlter/Investerview/releases/latest';
 // Address of the deployed data proxy (see worker/README.md). Empty = not deployed yet: the page
 // then uses Tencent and AllOrigins only. For testing, ?proxy=http://localhost:8787 overrides it.
@@ -178,7 +179,10 @@ function parseYahoo(j, symbol, interval, ext, source) { // the same shape server
   const regStart = hasSessions ? tod(reg.start) : 0, regEnd = hasSessions ? tod(reg.end) : 0;
   const byTime = new Map();
   for (let i = 0; i < ts.length; i++) {
-    const o = q.open && q.open[i], h = q.high && q.high[i], l = q.low && q.low[i], c = q.close && q.close[i];
+    const o = q.open && q.open[i], h = q.high && q.high[i], l = q.low && q.low[i];
+    let c = q.close && q.close[i];
+    // Yahoo leaves today's daily close empty once the overnight session starts at 9 pm ET: the latest regular-session price is that close
+    if (c == null && !intraday && i === ts.length - 1 && o != null && m.regularMarketPrice != null) c = m.regularMarketPrice;
     if (o == null || h == null || l == null || c == null) continue;
     let t = ts[i] + off;
     if (!intraday) t = Math.floor(t / 86400) * 86400;
@@ -235,7 +239,15 @@ function lastRsi(c, p = 14) {
   return l === 0 ? 100 : 100 - 100 / (1 + g / l);
 }
 const pct = (a, b) => (a != null && b ? (a / b - 1) * 100 : null);
-async function metrics(symbol) {
+// latest pre-market / after-hours / overnight price, if the most recent 5-minute bar is outside the regular session
+// (these bars come only through the data proxy)
+async function extQuote(symbol, last) {
+  try {
+    const e = await candles(symbol, '5m', '1d', true), b = e.bars[e.bars.length - 1];
+    return b && b.x ? { extPrice: b.close, extChg: pct(b.close, last), extSession: b.x === 2 ? 'overnight' : 'extended' } : {};
+  } catch { return {}; }
+}
+async function metrics(symbol, ext) {
   const d = await candles(symbol, '1d', '1y'), b = d.bars;
   if (b.length < 2) throw new Error('Not enough history');
   const c = b.map((x) => x.close), n = c.length, last = c[n - 1], back = (k) => (n > k ? c[n - 1 - k] : null);
@@ -250,15 +262,16 @@ async function metrics(symbol) {
     fromHigh: pct(last, Math.max(...b.map((x) => x.high))), fromLow: pct(last, Math.min(...b.map((x) => x.low))),
     w1: pct(last, back(w)), m1: pct(last, back(mo)), m3: pct(last, back(q)),
     spark: c.slice(-30),
+    ...(ext && (d.type === 'EQUITY' || d.type === 'ETF') && US_RE.test(symbol) ? await extQuote(symbol, last) : {}),
   };
 }
-async function screen(symbols) {
+async function screen(symbols, ext) {
   const rows = [], errors = [];
   let next = 0;
   const worker = async () => {
     while (next < symbols.length) {
       const s = symbols[next++];
-      try { rows.push(await metrics(s)); } catch (e) { errors.push({ symbol: s, error: e.message }); }
+      try { rows.push(await metrics(s, ext)); } catch (e) { errors.push({ symbol: s, error: e.message }); }
     }
   };
   await Promise.all(Array.from({ length: 4 }, worker));
@@ -298,7 +311,7 @@ async function api(path) {
   switch (u.pathname) {
     case '/api/version': return { version: VERSION };
     case '/api/candles': return candles((p.get('symbol') || '').toUpperCase(), p.get('interval'), p.get('range'), p.get('ext') === '1');
-    case '/api/screen': return screen(list());
+    case '/api/screen': return screen(list(), p.get('ext') === '1');
     case '/api/search': return search(p.get('q') || '');
     case '/api/state': return {}; // the web version keeps the watchlist and drawings in this browser only
     case '/api/ibkr': return { state: 'off' };

@@ -110,7 +110,9 @@ const state = {
   scale: store.get('scale', store.get('log', false) ? 1 : 0), // price scale: 0 regular, 1 log, 2 percent, 3 indexed to 100
   compare: store.get('compare', []), // other symbols drawn as lines on the chart
   raw: [], // bars as loaded; state.data is what the chart shows (Renko bricks in the Renko chart)
-  ext: !WEB, // pre-market and after-hours prices are always shown in the desktop app
+  // pre-market, after-hours and overnight-session prices are always shown: in the desktop app, and in the web
+  // version when it has a data proxy (the only source of them there)
+  ext: !WEB || !!(window.WebData && window.WebData.PROXY),
   extRuns: [],
   indicators: store.get('indicators', store.shared('indicators', [{ id: 1, type: 'SMA', period: 50 }, { id: 2, type: 'SMA', period: 200 }, { id: 3, type: 'VOL' }])),
   alerts: store.get('alerts', []), // { id, sym, kind, op: 'above' | 'below', price | value | period | line, time, hit, hitPrice }; see checkAlerts
