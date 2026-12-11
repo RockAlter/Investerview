@@ -14,7 +14,7 @@ If the Worker itself is down, the page falls back to Tencent and AllOrigins dire
 
 | Route | Example |
 |---|---|
-| `/candles` | `/candles?symbol=AAPL&interval=1d&range=1y` (add `&ext=1` for pre/after-market bars) |
+| `/candles` | `/candles?symbol=AAPL&interval=1d&range=1y` (add `&ext=1` for pre/after-market bars, `x: 1`, and for US stocks and ETFs the overnight session 9 pm – 4 am ET, `x: 2`, built from Nasdaq's one-minute prices, latest night only) |
 | `/search` | `/search?q=apple` |
 | `/health` | which upstream sources work from the Worker right now |
 | `/hit` | called once by the web page per visit; adds one to the day's anonymous totals (needs the `VISITS` KV namespace in `wrangler.toml`) |

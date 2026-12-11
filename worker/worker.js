@@ -6,6 +6,8 @@
 //      Four routes (two servers, each with and without a session cookie), as in server.js.
 //   2. Nasdaq        - US stocks and ETFs, daily / weekly / monthly.
 //   3. Tencent       - US stocks, ETFs and main indices, Hong Kong and China A-shares, daily / weekly / monthly.
+// With &ext=1, intraday bars of US stocks and ETFs include pre-market / after-hours (x: 1) and the overnight
+// session 9 pm - 4 am ET (x: 2, from Nasdaq, latest night only).
 // Routes (GET):  /candles?symbol=AAPL&interval=1d&range=1y[&ext=1]   /search?q=apple   /health
 // Answers are cached at Cloudflare's edge for a short while, so many viewers cost few upstream calls.
 // Which websites may use it: ALLOWED_ORIGINS in wrangler.toml (plus localhost, for testing).
@@ -25,7 +27,7 @@ const DEFAULT_ORIGINS = 'https://rockalter.github.io';
 
 // state kept while this Worker instance stays warm
 let yhStart = 0, yhBlockedUntil = 0, yhBlockedMsg = '', yhAuth = null;
-const downUntil = { Nasdaq: 0, Tencent: 0 };
+const downUntil = { Nasdaq: 0, Tencent: 0, Overnight: 0 };
 
 // "this source is unavailable" (try the next one), as opposed to "this source answered: no such symbol"
 const down = (msg) => Object.assign(new Error(msg), { unavailable: true });
@@ -99,13 +101,27 @@ async function yahooCandles(symbol, interval, range, ext) {
   const regStart = hasSessions ? tod(reg.start) : 0, regEnd = hasSessions ? tod(reg.end) : 0;
   const byTime = new Map();
   for (let i = 0; i < ts.length; i++) {
-    const o = q.open && q.open[i], h = q.high && q.high[i], l = q.low && q.low[i], c = q.close && q.close[i];
+    const o = q.open && q.open[i], h = q.high && q.high[i], l = q.low && q.low[i];
+    let c = q.close && q.close[i];
+    // Yahoo leaves today's daily close empty once the overnight session starts at 9 pm ET: the latest regular-session price is that close
+    if (c == null && !intraday && i === ts.length - 1 && o != null && m.regularMarketPrice != null) c = m.regularMarketPrice;
     if (o == null || h == null || l == null || c == null) continue;
     let t = ts[i] + off;
     if (!intraday) t = Math.floor(t / 86400) * 86400;
     const bar = { time: t, open: o, high: h, low: l, close: c, volume: (q.volume && q.volume[i]) || 0 };
     if (hasSessions) { const s = t % 86400; if (s < regStart || s >= regEnd) bar.x = 1; }
     byTime.set(t, bar);
+  }
+  // US stocks and ETFs: add the overnight session's bars (x: 2), built from Nasdaq's one-minute prices
+  if (hasSessions && intraday && m.exchangeTimezoneName === 'America/New_York') {
+    const step = STEP[interval], made = new Set();
+    for (const pt of await overnightMinutes(symbol)) {
+      const t = Math.floor(pt.t / step) * step;
+      let b = byTime.get(t);
+      if (b && !made.has(t)) continue; // Yahoo has this bar: keep Yahoo's
+      if (!b) { b = { time: t, open: pt.p, high: pt.p, low: pt.p, close: pt.p, volume: 0, x: 2 }; byTime.set(t, b); made.add(t); }
+      b.high = Math.max(b.high, pt.p); b.low = Math.min(b.low, pt.p); b.close = pt.p; b.volume += pt.v;
+    }
   }
   const bars = [...byTime.values()].sort((a, b) => a.time - b.time);
   return {
@@ -114,6 +130,39 @@ async function yahooCandles(symbol, interval, range, ext) {
     price: m.regularMarketPrice != null ? m.regularMarketPrice : (bars.length ? bars[bars.length - 1].close : null),
     bars, source: 'Yahoo Finance',
   };
+}
+
+// ---- overnight session -------------------------------------------------------
+// 9 pm - 4 am ET, on Nasdaq and NYSE Arca since 6 December 2026. Yahoo has no bars for it; Nasdaq's intraday chart has
+// one price and volume per minute for the current trading day (which starts at 9 pm the evening before), US stocks
+// and ETFs only. Each point: { t: ET wall-clock time in seconds, the convention the bars use, p: price, v: volume }.
+const nightCache = new Map(); // symbol -> { exp, p }, while this Worker instance stays warm
+function overnightMinutes(symbol) {
+  if (!US_RE.test(symbol) || downUntil.Overnight > Date.now()) return Promise.resolve([]);
+  const hit = nightCache.get(symbol);
+  if (hit && hit.exp > Date.now()) return hit.p;
+  const p = (async () => {
+    for (const cls of ['stocks', 'etf']) {
+      let j = null;
+      try {
+        const r = await fetch(`https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol.replace('-', '.'))}/chart?assetclass=${cls}&charttype=rs`,
+          { headers: { ...HEADERS, Origin: 'https://www.nasdaq.com', Referer: 'https://www.nasdaq.com/' }, signal: timeout(5000) }); // short: a chart must not wait long for this
+        if (r.ok) j = await r.json();
+      } catch { downUntil.Overnight = Date.now() + 120000; return []; }
+      const pts = j && j.data && Array.isArray(j.data.chart) ? j.data.chart : null;
+      if (!pts || !pts.length) continue; // not this asset class: try the other
+      const out = [];
+      for (const q of pts) {
+        const t = Math.round(q.x / 1000), h = Math.floor((t % 86400) / 3600), price = Number(q.y);
+        if ((h >= 20 || h < 4) && price > 0) out.push({ t, p: price, v: Number(q.w) || 0 });
+      }
+      return out;
+    }
+    return [];
+  })();
+  nightCache.set(symbol, { exp: Date.now() + 60000, p });
+  if (nightCache.size > 500) for (const [k, v] of nightCache) if (v.exp <= Date.now()) nightCache.delete(k);
+  return p;
 }
 
 // ---- backups (daily / weekly / monthly only) -------------------------------
@@ -235,6 +284,7 @@ async function health() {
       test('Yahoo Finance', () => { yhBlockedUntil = 0; return yahooCandles('AAPL', '1d', '5d'); }),
       test('Nasdaq', () => nasdaq('AAPL', '1d', 31)),
       test('Tencent', () => tencent('AAPL', '1d', 31)),
+      (async () => { const t0 = Date.now(); downUntil.Overnight = 0; nightCache.delete('AAPL'); const pts = await overnightMinutes('AAPL'); return { source: 'Nasdaq overnight session', working: pts.length > 0, minutes: pts.length, ms: Date.now() - t0 }; })(),
     ]),
   };
 }
